@@ -154,3 +154,66 @@ kubectl describe netpol allow-order-service -n prod-inventory
 
 ### 💡 Çıkarılan Dersler (Action Items)
 * Namespace taşıma işlemlerinden önce, taşınacak servisin iletişim kurduğu tüm hedef namespace'lerdeki `NetworkPolicy` ve `RBAC` kuralları bağımlılık kontrol listesine (checklist) eklenmeli.
+
+
+# 🚨 Incident #04: Yeni Deployment Pod'ları `Pending` Durumunda Takılı Kaldı, Mevcutlar `Evicted` Oluyor (`DiskPressure`)
+
+## 📋 Olay Özeti (Belirtiler)
+* **Alarm:** `[CRITICAL] worker-node-02 Pod Evictions Detected & New Deployments Stuck in Pending`
+* **Ortam:** Production Kubernetes (3 Worker Node'lu Cluster, `prod-core` namespace)
+* **Bağlam:** Rutin güncellemeler sırasında yeni pod'lar (`checkout-api`) `Pending` durumunda takılı kalıyor; `worker-node-02` üzerinde çalışan mevcut sağlıklı pod'lar (`search-indexer`, `notification-svc`) ise aniden `Evicted` (tahliye edildi) durumuna düşüyor.
+* **Çelişki:** Grafana metriklerine göre tüm node'larda CPU kullanımı `%30`, RAM kullanımı `%45` civarında (CPU ve RAM fazlasıyla boş).
+
+---
+
+## 🔍 Teşhis Adımları ve Kullanılan Komutlar
+
+CPU ve RAM kullanımı düşük olduğu için sorun node seviyesindeki diğer kaynaklara (`Disk`, `PID`, `Taint`) yönlendirilerek incelendi:
+
+### 1. Pod Durumlarının ve Node Dağılımının Kontrolü
+```bash
+kubectl get pods -o wide -n prod-core
+```
+* **Bulgu:** `checkout-api` `Pending` durumda (`NODE: <none>`), `worker-node-02` üzerindeki iki pod ise `Evicted` durumda.
+
+### 2. Pending ve Evicted Pod Detaylarının İncelenmesi
+```bash
+kubectl describe pod checkout-api-6b9d8f7c-p2k9m -n prod-core
+kubectl describe pod search-indexer-5f8a2b1c-x9q4l -n prod-core
+```
+* **Bulgu (`Pending`):** `0/3 nodes are available: 1 node(s) had untolerated taint {node.kubernetes.io/disk-pressure: }, 2 node(s) didn't match pod anti-affinity rules.`
+* **Bulgu (`Evicted`):** `The node was low on resource: ephemeral-storage. Threshold quantity: 10Gi, available: 4.2Gi.`
+
+### 3. Sorunlu Node'un İncelenmesi
+```bash
+kubectl describe node worker-node-02
+```
+* **Bulgu:** `Conditions` altında **`DiskPressure: True`**, `Taints` altında ise **`node.kubernetes.io/disk-pressure:NoSchedule`** tespit edildi. Kubelet `EvictionThresholdMet` uyarısı vererek yer açmak için pod'ları tahliye etmeye başlamış.
+
+---
+
+## 🎯 Kök Neden (Root Cause)
+* **Node Disk Doluluğu (`ephemeral-storage`):** Sorun tek bir container'ın kotası değil, doğrudan `worker-node-02` sunucusunun kendi diskinin dolmasıdır.
+* Kubelet, node üzerindeki boş disk alanı `10Gi` eşiğinin altına (`4.2Gi`) düştüğü için sunucuya otomatik olarak `disk-pressure:NoSchedule` taint'i bastı (yeni pod'ların gelmesini engelledi) ve yer açmak için mevcut pod'ları `Evicted` ederek tahliye etti. *(Not: Pod YAML'ında `ephemeral-storage` artırmak disk alanı yaratmaz; fiziksel/sanal node diskinde yer açılması gerekir).*
+
+---
+
+## 🛠️ Çözüm
+
+### Acil Müdahale (Node Seviyesinde Linux & Containerd Temizliği)
+1. Sorunlu node'a SSH ile bağlanılarak diski neyin doldurduğu tespit edildi:
+   ```bash
+   ssh user@worker-node-02
+   df -h
+   du -sh /var/log/* /var/lib/containerd/* | sort -hr | head -n 10
+   ```
+2. Kullanılmayan eski container imajları ve şişmiş log dosyaları temizlendi:
+   ```bash
+   crictl rmi --prune
+   ```
+3. Boş disk alanı `10Gi` eşiğinin üzerine çıktığında kubelet `DiskPressure` durumunu ve `NoSchedule` taint'ini otomatik olarak kaldırdı; `Pending` bekleyen `checkout-api` pod'u kendiliğinden ayağa kalktı. Eski `Evicted` pod kalıntıları temizlendi.
+
+### Uzun Vadeli Önlemler
+* **Proaktif Alarm:** Prometheus/Grafana üzerinde node disk kullanımı `%80`'i geçtiğinde uyarı verecek `NodeDiskRunningFull` alarmı tanımlandı.
+* **Kubelet Garbage Collection & Log Rotation:** `containerLogMaxSize` ve `imageGCHighThresholdPercent` değerleri yapılandırıldı.
+* **Pod Bazlı Limitler:** Tek bir hatalı pod'un tüm node diskini doldurmasını engellemek için Deployment YAML'larına `limits.ephemeral-storage` eklendi.
