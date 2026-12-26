@@ -99,3 +99,58 @@ kubectl logs report-worker-6d4b8c9f7-k9p2m -n prod-analytics --previous
 ### Uzun Vadeli Çözüm (Kod ve Mimari Optimizasyon)
 * **Streaming / Chunking:** Tüm veri setini tek seferde RAM'e çekmek yerine parça parça (ör. 10.000'er satırlık bloklar halinde) okuyup diske/PDF'e yazacak şekilde kod iyileştirmesi planlandı.
 * **Asenkron İş Kuyruğu:** Ağır raporlama işlerinin ana servislerden izole edilip kuyruk (RabbitMQ/Kafka) tabanlı ölçeklenebilir worker'lar veya Kubernetes `Job` yapısıyla çalıştırılması hedeflendi.
+
+
+# 🚨 Incident #03: Yeni Taşınan Sipariş Servisi Stok Servisine Ulaşamıyor (`NetworkPolicy` Engeli)
+
+## 📋 Olay Özeti (Belirtiler)
+* **Alarm:** `[CRITICAL] order-service Checkout Failure Rate: %100`
+* **Ortam:** Production Kubernetes (`prod-orders` ve `prod-inventory` namespace'leri)
+* **Bağlam:** Güvenlik ve izolasyon amacıyla `order-service` uygulaması `default` namespace'inden yeni oluşturulan `prod-orders` namespace'ine taşındı. Pod'lar `Running` durumda olmasına rağmen müşteriler sipariş oluştururken `500 Internal Server Error` almaya başladı.
+* **Çelişki:** Kodda hiçbir değişiklik yapılmadı ve hedef servis olan `inventory-service` (`prod-inventory` namespace'inde) `2/2 Running` ve tamamen sağlıklı durumdaydı.
+
+---
+
+## 🔍 Teşhis Adımları ve Kullanılan Komutlar
+
+Servisin yeni namespace'e taşınması sonrası ağ izinleri ve uygulama logları incelendi *(Not: `kubectl get all` komutu `NetworkPolicy`, `ConfigMap` ve `Secret` objelerini listelemez; bu nedenle ağ politikaları doğrudan sorgulandı)*:
+
+### 1. Uygulama Loglarının İncelenmesi
+```bash
+kubectl logs order-service-5c8d7f9b-m4n2x -n prod-orders
+```
+* **Bulgu:** `order-service`, `http://inventory-service.prod-inventory.svc.cluster.local:8080/api/stock` adresine istek atıyor ancak 5 saniye sonra **`ConnectTimeoutError`** (zaman aşımı) alarak `500` dönüyor.
+
+### 2. Ağ Politikalarının (`NetworkPolicy`) Kontrolü
+```bash
+kubectl get netpol -n prod-orders
+kubectl get netpol -n prod-inventory
+```
+* **Bulgu:** `prod-inventory` namespace'inde `allow-order-service` isimli bir `NetworkPolicy` objesi mevcut.
+
+### 3. Ağ Politikası Detaylarının İncelenmesi
+```bash
+kubectl describe netpol allow-order-service -n prod-inventory
+```
+* **Bulgu:** `allow-order-service` politikası, `inventory-service` pod'larına `8080/TCP` portundan gelen (`Ingress` yönlü) trafiğe yalnızca **`NamespaceSelector: kubernetes.io/metadata.name=default`** ve `PodSelector: app=order-service` etiketine sahip pod'lardan izin veriyor.
+
+---
+
+## 🎯 Kök Neden (Root Cause)
+* **Eski Namespace'e Bağlı `NetworkPolicy`:** `inventory-service` önündeki güvenlik duvarı kuralı (`NetworkPolicy`), yalnızca eski `default` namespace'inden gelen isteklere izin vermeye devam ediyordu.
+* **Neden `Connection Refused` Değil de `Timeout`?** Kubernetes `NetworkPolicy` kuralları, izin verilmeyen kaynaklardan gelen paketleri reddetmek (RST) yerine sessizce düşürür (**DROP**). Paketlere yanıt dönmediği için istemci (`order-service`) 5 saniye bekleyip `ConnectTimeoutError` hatası üretti.
+
+---
+
+## 🛠️ Çözüm (GitOps / ArgoCD Yaklaşımı)
+1. **Manifesto Güncellemesi (Git -> Cluster):** Git deposundaki `prod-inventory` dizininde bulunan `networkpolicy.yaml` dosyasında `namespaceSelector` değeri güncellenip PR açıldı:
+   ```yaml
+   namespaceSelector:
+     matchLabels:
+       kubernetes.io/metadata.name: prod-orders
+   ```
+2. **ArgoCD Senkronizasyonu:** ArgoCD değişikliği Git'ten çekip (Pull) kümeye uyguladı. *(Not: Manuel `kubectl apply` yapılmaz; aksi halde ArgoCD `OutOfSync` olur ve `selfHeal` açıksa değişikliği geri alır).*
+3. **Restart Gerekmedi:** `NetworkPolicy` kuralları CNI (ağ katmanı) üzerinde anında devreye girdiği için pod'ları yeniden başlatmaya (`rollout restart`) gerek kalmadan trafik akışı normale döndü.
+
+### 💡 Çıkarılan Dersler (Action Items)
+* Namespace taşıma işlemlerinden önce, taşınacak servisin iletişim kurduğu tüm hedef namespace'lerdeki `NetworkPolicy` ve `RBAC` kuralları bağımlılık kontrol listesine (checklist) eklenmeli.
