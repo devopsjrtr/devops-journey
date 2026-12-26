@@ -48,3 +48,54 @@ ArgoCD (`selfHeal` aktif) kullanılan bir ortamda canlıda `kubectl edit svc` il
 
 ### 💡 Çıkarılan Dersler (Action Items)
 * CI/CD pipeline'ına (veya PR kontrol listesine) `Deployment` container portları ile `Service` `targetPort` değerlerinin tutarlılığını doğrulayan statik manifesto kontrolü (ör. `kube-linter` / `conftest`) eklenmeli.
+
+
+# 🚨 Incident #02: Raporlama Servisi Her Saat Başı Kendini Kapatıyor (`OOMKilled`)
+
+## 📋 Olay Özeti (Belirtiler)
+* **Alarm:** `[WARNING] report-worker High Pod Restart Count (Son 3 saatte 6 restart)`
+* **Ortam:** Production Kubernetes (`prod-analytics` namespace)
+* **Bağlam:** Büyük veri raporlarını PDF'e çeviren `report-worker` pod'u, yoğun rapor oluşturma isteklerinde aniden yeniden başlıyor ve kullanıcıların indirme işlemi yarıda kesiliyor.
+* **Çelişki:** Yeni bir deployment yapılmadı ve uygulama loglarında hiçbir Python/Java exception veya hata satırı görünmüyor; log akışı bir anda bıçak gibi kesiliyor.
+
+---
+
+## 🔍 Teşhis Adımları ve Kullanılan Komutlar
+
+Uygulama loglarında hata görünmediği için Kubernetes seviyesindeki pod yaşam döngüsü (`Last State`, `Exit Code`) ve ölen container'ın son logları incelendi:
+
+### 1. Pod Durumu ve Restart Sayısı Kontrolü
+```bash
+kubectl get pods -n prod-analytics
+```
+* **Bulgu:** `report-worker-6d4b8c9f7-k9p2m` pod'u `Running` durumda ancak son 3 saatte 6 kez yeniden başlamış (`RESTARTS: 6`).
+
+### 2. Pod Detayı ve Kapanma Sebebi (`describe`)
+```bash
+kubectl describe pod report-worker-6d4b8c9f7-k9p2m -n prod-analytics
+```
+* **Bulgu:** `Last State: Terminated` altında **`Reason: OOMKilled`** ve **`Exit Code: 137`** tespit edildi. Container kaynak limitleri `limits.memory: 512Mi` olarak tanımlanmış.
+
+### 3. Ölen Container'ın Son Logları (`--previous`)
+```bash
+kubectl logs report-worker-6d4b8c9f7-k9p2m -n prod-analytics --previous
+```
+* **Bulgu:** Loglar `450,000` satırlık satış raporunun veritabanından çekilip `Rendering PDF tables in memory...` aşamasına geçtiği saniyede aniden kesiliyor.
+
+---
+
+## 🎯 Kök Neden (Root Cause)
+* **Bellek Limitinin Aşılması (`OOMKilled` / `Exit Code 137`):** `report-worker` pod'u 450.000 satırlık veriyi tek seferde belleğe (RAM) yükleyerek PDF üretmeye çalışırken tanımlı `512Mi` bellek limitini aştı.
+* **Neden Uygulama Loglarında Hata Yok?** Limit aşıldığı anda devreye uygulama değil, doğrudan **Linux Kernel (OOM Killer)** girdi ve sürece `SIGKILL` (`128 + 9 = 137`) sinyali göndererek fişini anında çekti. Süreç kendini zarifçe kapatıp (`SIGTERM`) hata logu yazma fırsatı bulamadı.
+
+---
+
+## 🛠️ Çözüm
+
+### Kısa Vadeli Çözüm (GitOps / Kubernetes)
+1. Grafana/Prometheus bellek grafikleri (veya `kubectl top pod -n prod-analytics`) incelenerek yoğun rapor anındaki gerçekçi bellek ihtiyacı belirlendi.
+2. Git deposundaki `deployment.yaml` dosyasında `requests.memory` ve `limits.memory` değerleri (ör. `1Gi` / `2Gi`) güncellenip PR açıldı; ArgoCD değişikliği otomatik olarak senkronize etti. *(Not: GitOps olmayan manuel ortamlarda `kubectl apply -f deployment.yaml` kullanılır).*
+
+### Uzun Vadeli Çözüm (Kod ve Mimari Optimizasyon)
+* **Streaming / Chunking:** Tüm veri setini tek seferde RAM'e çekmek yerine parça parça (ör. 10.000'er satırlık bloklar halinde) okuyup diske/PDF'e yazacak şekilde kod iyileştirmesi planlandı.
+* **Asenkron İş Kuyruğu:** Ağır raporlama işlerinin ana servislerden izole edilip kuyruk (RabbitMQ/Kafka) tabanlı ölçeklenebilir worker'lar veya Kubernetes `Job` yapısıyla çalıştırılması hedeflendi.
