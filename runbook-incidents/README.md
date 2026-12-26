@@ -217,3 +217,81 @@ kubectl describe node worker-node-02
 * **Proaktif Alarm:** Prometheus/Grafana üzerinde node disk kullanımı `%80`'i geçtiğinde uyarı verecek `NodeDiskRunningFull` alarmı tanımlandı.
 * **Kubelet Garbage Collection & Log Rotation:** `containerLogMaxSize` ve `imageGCHighThresholdPercent` değerleri yapılandırıldı.
 * **Pod Bazlı Limitler:** Tek bir hatalı pod'un tüm node diskini doldurmasını engellemek için Deployment YAML'larına `limits.ephemeral-storage` eklendi.
+
+
+# 🚨 Incident #05: Yeni Sürüm Sürekli Kapanıp Açılıyor Ama Loglarda Hata Yok (`LivenessProbe` / `Exit Code 143`)
+
+## 📋 Olay Özeti (Belirtiler)
+* **Alarm:** `[CRITICAL] auth-service in CrashLoopBackOff (prod-auth namespace)`
+* **Ortam:** Production Kubernetes (`prod-auth` namespace)
+* **Bağlam:** Yeni şifreleme kütüphanesi ve önbellek (cache) ısınma adımı eklenen `v3.1.0` sürümü canlıya alındı. Yeni pod'lar `Ready` durumuna geçemeden her ~25 saniyede bir kapanıp yeniden başlıyor ve `CrashLoopBackOff` durumuna düşüyor.
+* **Çelişki:** Uygulama local Docker ortamında ~35–40 saniyede sorunsuz açılıyor. Grafana metriklerine göre RAM kullanımı limitin yarısında (`OOMKilled` değil) ve uygulama loglarında herhangi bir hata/exception bulunmuyor.
+
+---
+
+## 🔍 Teşhis Adımları ve Kullanılan Komutlar
+
+Pod'un açılış sürecinde neden sonlandırıldığını doğrulamak için pod detayları ve ölen container'ın son logları incelendi:
+
+### 1. Pod Detayı, Probe Ayarları ve Kapanma Sebebi (`describe`)
+```bash
+kubectl describe pod auth-service-8f9c2d1a-t7k4x -n prod-auth
+```
+* **Bulgu:**
+  * `Last State: Terminated`, `Reason: Error`, **`Exit Code: 143`** (`SIGTERM`).
+  * `Liveness: http-get http://:8080/healthz delay=10s timeout=1s period=5s #success=1 #failure=3`
+  * `Events` altında `Liveness probe failed ... connection refused` ve `Killing: Container auth-service failed liveness probe, will be restarted` kayıtları tespit edildi.
+
+### 2. Ölen Container'ın Son Logları (`--previous`)
+```bash
+kubectl logs auth-service-8f9c2d1a-t7k4x -n prod-auth --previous
+```
+* **Bulgu:** Uygulama tam `Warming up session cache (50% complete)...` aşamasındayken 25. saniyede `Received SIGTERM signal. Shutting down gracefully...` yazıp kapanmış.
+
+---
+
+## 🎯 Kök Neden (Root Cause)
+* **Erken Tetiklenen `livenessProbe`:** `auth-service` yeni sürümle birlikte açılışta 35–40 saniye sürüyor. Ancak mevcut `livenessProbe` ayarları pod'a yalnızca **25 saniye** tanıyor:
+  $$\text{Toplam Süre} = \text{initialDelaySeconds } (10\text{s}) + (\text{periodSeconds } (5\text{s}) \times \text{failureThreshold } (3)) = 25\text{s}$$
+* **Exit Code 143 (`SIGTERM`):** 25. saniyede 3. kez üst üste `connection refused` alan kubelet, uygulamanın kilitlendiğini varsayarak container'a `SIGTERM` (`128 + 15 = 143`) gönderip yeniden başlattı.
+
+---
+
+## 🛠️ Çözüm (GitOps / Kubernetes)
+Sadece `livenessProbe.initialDelaySeconds` değerini uzatmak, uygulama açıldıktan sonra oluşabilecek gerçek donmaların geç fark edilmesine yol açar. Bunun yerine yavaş açılan uygulamalar için tasarlanan **`startupProbe`** eklendi.
+
+Git deposundaki `deployment.yaml` dosyası güncellenip ArgoCD ile senkronize edildi:
+
+```yaml
+startupProbe:
+  httpGet:
+    path: /healthz
+    port: 8080
+  failureThreshold: 12   # 12 başarısız deneme x 5s = Açılış için en fazla 60 saniye tanır
+  periodSeconds: 5
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: 8080
+  periodSeconds: 5       # Uygulama açıldıktan sonra her 5 saniyede bir kontrol eder
+  failureThreshold: 3
+```
+
+### 📐 Optimum `failureThreshold` Değeri Nasıl Belirlenir? (Neden `12`?)
+`failureThreshold` saniye değil, **izin verilen başarısız deneme sayısını (adet)** ifade eder. Uygulamaya tanınan toplam açılış süresi şu formülle hesaplanır:
+
+$$\text{Maksimum Açılış Süresi} = \text{periodSeconds} \times \text{failureThreshold}$$
+
+Bu vakada `12` değerine şu 4 adımlık pratik yöntemle ulaşıldı:
+1. **En Kötü Senaryo Ölçümü:** Uygulamanın yoğun yük veya soğuk başlangıç (cold start) altındaki en uzun açılış süresi ölçülür (örneğimizde **35–40 saniye**).
+2. **%50 Güvenlik Payı (Buffer) Ekleme:** Production ortamındaki olası CPU sıkışması veya veritabanı gecikmeleri için en kötü sürenin üzerine %50 pay eklenir: $40\text{ sn} \times 1.5 = \mathbf{60\text{ saniye}}$.
+3. **`periodSeconds` Seçimi:** Uygulama açıldığında Kubernetes'in bunu hızlıca fark edip trafiği (`readinessProbe`) açması için kontrol aralığı **5 saniye** (veya en fazla 10 saniye) seçilir.
+4. **Eşik Hesabı:** $60\text{ sn} \div 5\text{ sn} = \mathbf{12}$ deneme.
+
+*(Not: `failureThreshold` değerini gereksiz yere çok yüksek —örneğin `100`— vermek önerilmez. Yanlış DB şifresi gibi gerçek bir açılış hatasında Kubernetes'in bunu fark edip pod'u yeniden başlatması veya `CrashLoopBackOff` alarmının düşmesi 8+ dakika gecikir).*
+
+---
+
+### 💡 Çıkarılan Dersler (Action Items)
+* Açılış süresi değişken veya uzun (cache ısınması, migration, JVM/Spring Boot vb.) servislerde `livenessProbe` gecikmesini şişirmek yerine mutlaka `startupProbe` kullanılmalı.
+* `startupProbe` toleransı, uygulamanın en kötü normal açılış süresine **%50 güvenlik payı** eklenerek hesaplanmalı.
