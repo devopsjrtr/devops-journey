@@ -1682,6 +1682,45 @@ Bugün, DevOps piramidinin en önemli aşamalarından biri olan **Aşama 4: Orch
 
 ## ⚙️ Uygulama Adımları
 
+EK NOT: Kubernetes kurulumu, AWS EC2 üzerinde değil, offline virtual ev makinesinde yapılacaksa veya EC2 minikube üzerinde varsayılan cluster kurulumu dışında bir kurulum yapılmak istenirse, aşağıdaki adımlar izlenir.
+
+## Minikube Çok Düğümlü Cluster Senaryoları
+
+> `--nodes` toplam düğüm sayısını belirtir: buna **1 control-plane (master)** dahildir.  
+> Örneğin `--nodes=3`, 1 control-plane ve 2 worker oluşturur. Aşağıdaki örneklerde Docker driver ve `minikube` profili kullanılmıştır.
+
+### 1. Çalışan tek control-plane’li cluster’a 1 worker ekleme
+
+```bash
+minikube node add -p minikube
+kubectl --context=minikube get nodes -o wide
+```
+### 2. Çalışan tek control-plane’li cluster’a birden fazla worker ekleme
+İki worker eklemek için:
+
+```bash
+minikube node add -p minikube
+minikube node add -p minikube
+kubectl --context=minikube get nodes -o wide
+```
+Daha fazla worker eklemek için minikube node add -p minikube komutunu gereken sayıda tekrarlayın.
+
+### 3. Durdurulmuş cluster’ı başlatırken 1 worker oluşturma
+Toplam iki düğüm: 1 control-plane ve 1 worker.
+
+```bash
+minikube start --driver=docker --nodes=2 -p minikube
+kubectl --context=minikube get nodes -o wide
+```
+### 4. Durdurulmuş cluster’ı başlatırken birden fazla worker oluşturma
+Örneğin toplam üç düğüm: 1 control-plane ve 2 worker.
+
+```bash
+minikube start --driver=docker --nodes=3 -p minikube
+kubectl --context=minikube get nodes -o wide
+```
+kubectl get nodes çıktısında worker düğümlerinin ROLES alanı bazı sürümlerde <none> görünebilir; bu normaldir. Her worker için minikube node add işlemi cluster’a bir düğüm ekler.
+
 ### 1. K8s İçin Terraform Altyapısının Kurulması
 Kubernetes'i rahat çalıştırabilmesi için `t3.medium` tipinde ve 20GB diskli bir sunucu Terraform ile inşa edildi. İlgili güvenlik grubunda SSH (22) ve NodePort uygulamaları için (30000-32767) port aralığı açıldı. Dün oluşturulan `ansible-ssh-key` sunucuya bağlandı.
 
